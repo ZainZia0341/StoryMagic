@@ -1,7 +1,7 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
-import { openAIStoryService } from "./services/openaiService";
+import { openAIStoryService, IMAGE_STYLES } from "./services/openaiService";
 import { geminiImageService } from "./services/geminiService";
 import { pdfService } from "./services/pdfService";
 import {
@@ -45,31 +45,43 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } else {
       res.status(404).json({ error: 'Image not found' });
     }
-  });  // Create a new story with AI generation
+  });  
+
+  // Create a new story with AI generation
   app.post('/api/stories', async (req, res) => {
     let storyId: string | undefined;
     try {
       const request = createStoryRequestSchema.parse(req.body);
+      
+      // Get style ID from request, default to 1 (anime) if not provided
+      const imageStyleId = request.imageStyleId || 1;
 
       // Create initial story record
       const story = await storage.createStory({
         title: request.title || "Untitled Story",
         status: "generating",
         totalPages: request.totalPages,
-        description: request.prompt
+        description: request.prompt,
+        imageStyleId: imageStyleId // Store the style ID
       });
       storyId = story.id;
 
-      // Generate story content with OpenAI
+      // Generate story content with OpenAI (now includes style)
       const generatedStory = await openAIStoryService.generateStory({
         prompt: request.prompt,
-        totalPages: request.totalPages
+        totalPages: request.totalPages,
+        authorName: request.authorName,
+        websiteName: request.websiteName || "StoryForge",
+        imageStyleId: imageStyleId // Pass the style ID
       });
 
-      // Update story title from AI generation
+      // Update story with title and cover data
       const updatedStory = await storage.updateStory(story.id, {
         title: generatedStory.title,
-        status: "complete"
+        status: "complete",
+        frontCoverPrompt: generatedStory.frontCover.imagePrompt,
+        backCoverPrompt: generatedStory.backCover.imagePrompt,
+        backCoverText: generatedStory.backCover.text
       });
 
       // Create story pages
@@ -83,16 +95,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
         pages.push(page);
       }
-
+      console.log(`Created ${pages.length} pages for story ${story.id} with style ${imageStyleId}`);
+      
       res.json({
         story: updatedStory,
-        pages: pages
+        pages: pages,
+        frontCover: generatedStory.frontCover,
+        backCover: generatedStory.backCover
       });
 
     } catch (error) {
       console.error('Create story error:', error);
 
-      // If OpenAI generation fails, mark story as failed instead of leaving it in generating state
       if (storyId) {
         try {
           await storage.updateStory(storyId, { status: "error" });
@@ -101,7 +115,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      // Return proper status codes for validation errors
       if (error instanceof z.ZodError) {
         return res.status(400).json({
           error: 'Invalid request data',
@@ -114,6 +127,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
     }
   });
+
 
   // Get a story with its pages
   app.get('/api/stories/:id', async (req, res) => {
@@ -206,7 +220,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Generate image using the page's image prompt
       const generatedImage = await geminiImageService.generateImage({
         prompt: page.imagePrompt,
-        enhancePrompt: true
+        enhancePrompt: false // Don't enhance since it already has the style
       });
 
       // Update the page with the generated image URL
@@ -227,100 +241,96 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Route to generate all images for a story at once for consistency
-app.post('/api/stories/:storyId/generate-all-images', async (req, res) => {
-  try {
-    console.log(`Batch generate request for storyId: ${req.params.storyId}`);
-    console.log('Request body:', req.body);
+   // Route to generate all images for a story at once for consistency
+  app.post('/api/stories/:storyId/generate-all-images', async (req, res) => {
+    try {
+      console.log(`Batch generate request for storyId: ${req.params.storyId}`);
+      console.log('Request body:', req.body);
 
-    const story = await storage.getStory(req.params.storyId);
-    if (!story) {
-      return res.status(404).json({ error: 'Story not found' });
-    }
+      const story = await storage.getStory(req.params.storyId);
+      if (!story) {
+        return res.status(404).json({ error: 'Story not found' });
+      }
 
-    const pages = await storage.getStoryPages(req.params.storyId);
-    if (!pages || pages.length === 0) {
-      return res.status(404).json({ error: 'No pages found for story' });
-    }
+      const pages = await storage.getStoryPages(req.params.storyId);
+      if (!pages || pages.length === 0) {
+        return res.status(404).json({ error: 'No pages found for story' });
+      }
 
-    // --- PROMPT CONSTRUCTION ---
-    // 1. Select the Image Style
-    const styleIndex = 1; // 0 = traditional_cartoon
-    const stylePrefix = imageStyles[styleIndex];
-    console.log(`Selected Style (index ${styleIndex}):`, stylePrefix);
+      // --- SIMPLIFIED PROMPT CONSTRUCTION ---
+      // Since GPT already includes the style in each imagePrompt, we just need to add character consistency
+      
+      const { characterDescription } = req.body;
+      let characterPrefix = "";
+      if (characterDescription && characterDescription.trim()) {
+        characterPrefix = `MAIN CHARACTER (must appear exactly the same in all images): ${characterDescription.trim()}.`;
+        console.log('Character Prefix:', characterPrefix);
+      }
 
-    // 2. Define the Main Character
-    const { characterDescription } = req.body;
-    let characterPrefix = "";
-    if (characterDescription && characterDescription.trim()) {
-      characterPrefix = `MAIN CHARACTER (must appear exactly the same in all images): ${characterDescription.trim()}.`;
-      console.log('Character Prefix:', characterPrefix);
-    }
+      const storyPrefix = `Story: "${story.title}".`;
+      console.log('Story Prefix:', storyPrefix);
 
-    // 3. Define Story Context
-    const storyPrefix = `Story: "${story.title}".`;
-    console.log('Story Prefix:', storyPrefix);
+      // Track session ID across all page generations
+      let currentSessionId: string | undefined = undefined;
 
-    // 🔑 KEY FIX: Track session ID across all page generations
-    let currentSessionId: string | undefined = undefined;
+      // Generate all images
+      const updatedPages = [];
+      for (const page of pages) {
+        if (page.imagePrompt) {
+          try {
+            // The imagePrompt from GPT already has the style, so we just add character consistency
+            const enhancedPrompt = characterDescription 
+              ? `${characterPrefix} ${storyPrefix} ${page.imagePrompt}`
+              : page.imagePrompt; // Use as-is if no character description
 
-    // Generate all images with the unified prompt structure
-    const updatedPages = [];
-    for (const page of pages) {
-      if (page.imagePrompt) {
-        try {
-          // Combine all parts: {image style} {character style} {story context} {page details}
-          const enhancedPrompt = `${stylePrefix} ${characterPrefix} ${storyPrefix} Scene: ${page.imagePrompt}`;
+            console.log(`--- Generating image for page ${page.pageNumber} ---`);
+            console.log('Final Prompt:', enhancedPrompt);
 
-          console.log(`--- Generating image for page ${page.pageNumber} ---`);
-          console.log('Final Enhanced Prompt:', enhancedPrompt);
+            // Pass sessionId to reuse the same chat session
+            const generatedImage = await geminiImageService.generateImage({
+              prompt: enhancedPrompt,
+              enhancePrompt: false, // Don't enhance since it's already complete
+              sessionId: currentSessionId,
+            });
 
-          // ✅ FIX: Pass sessionId to reuse the same chat session
-          const generatedImage = await geminiImageService.generateImage({
-            prompt: enhancedPrompt,
-            enhancePrompt: false, // We've already manually constructed the prompt
-            sessionId: currentSessionId, // 🔑 Pass session ID here!
-          });
+            // Save the session ID for the next iteration
+            currentSessionId = generatedImage.sessionId;
 
-          // ✅ FIX: Save the session ID for the next iteration
-          currentSessionId = generatedImage.sessionId;
+            console.log(`Image generated for page ${page.pageNumber}. URL: ${generatedImage.imageUrl}`);
+            console.log(`Using session ID: ${currentSessionId}`);
 
-          console.log(`Image generated for page ${page.pageNumber}. URL: ${generatedImage.imageUrl}`);
-          console.log(`Using session ID: ${currentSessionId}`);
-
-          const updatedPage = await storage.updateStoryPage(page.id, { imageUrl: generatedImage.imageUrl });
-          updatedPages.push(updatedPage);
-        } catch (pageError) {
-          console.error(`Failed to generate image for page ${page.pageNumber}:`, pageError);
-          // Continue with other pages even if one fails
+            const updatedPage = await storage.updateStoryPage(page.id, { imageUrl: generatedImage.imageUrl });
+            updatedPages.push(updatedPage);
+          } catch (pageError) {
+            console.error(`Failed to generate image for page ${page.pageNumber}:`, pageError);
+            updatedPages.push(page);
+          }
+        } else {
+          console.log(`Skipping page ${page.pageNumber} as it has no image prompt.`);
           updatedPages.push(page);
         }
-      } else {
-        console.log(`Skipping page ${page.pageNumber} as it has no image prompt.`);
-        updatedPages.push(page);
       }
+
+      // Clean up the session after all images are generated
+      if (currentSessionId) {
+        geminiImageService.endChatSession(currentSessionId);
+        console.log(`Cleaned up chat session: ${currentSessionId}`);
+      }
+
+      const result = {
+        story: story,
+        pages: updatedPages,
+        message: `Generated images for ${updatedPages.filter(p => p?.imageUrl).length} pages with consistent style and character design`
+      };
+
+      console.log('Batch generation complete. Sending response.');
+      res.json(result);
+
+    } catch (error) {
+      console.error('Batch generate images error:', error);
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to generate images' });
     }
-
-    // ✅ Optional: Clean up the session after all images are generated
-    if (currentSessionId) {
-      geminiImageService.endChatSession(currentSessionId);
-      console.log(`Cleaned up chat session: ${currentSessionId}`);
-    }
-
-    const result = {
-      story: story,
-      pages: updatedPages,
-      message: `Generated images for ${updatedPages.filter(p => p?.imageUrl).length} pages with consistent character design using session: ${currentSessionId}`
-    };
-
-    console.log('Batch generation complete. Sending response.');
-    res.json(result);
-
-  } catch (error) {
-    console.error('Batch generate images error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to generate images' });
-  }
-});
+  });
 
   // Regenerate image with custom prompt
   app.post('/api/generate-image', async (req, res) => {
@@ -328,21 +338,17 @@ app.post('/api/stories/:storyId/generate-all-images', async (req, res) => {
       const request = generateImageRequestSchema.parse(req.body);
       console.log('Received custom image generation request:', request);
 
-      // --- PROMPT CONSTRUCTION ---
-      // 1. Select the Image Style
-      // For now, we hardcode the index. You can make this dynamic later.
-      const styleIndex = 1; // 0 = traditional_cartoon
-      const stylePrefix = imageStyles[styleIndex];
-      console.log(`Selected Style (index ${styleIndex}):`, stylePrefix);
+      // For custom generation, get style from request or use default
+      const imageStyleId = request.imageStyleId || 1;
+      const selectedStyle = Object.values(IMAGE_STYLES).find(s => s.id === imageStyleId) || IMAGE_STYLES.anime_kid;
 
-      // 2. Combine style with user's prompt
-      // This endpoint does not include character consistency.
-      const finalPrompt = `${stylePrefix} Scene: ${request.prompt}`;
+      // Combine style with user's prompt
+      const finalPrompt = `${selectedStyle.prompt} Scene: ${request.prompt}`;
       console.log('Final Prompt for single image:', finalPrompt);
 
       const generatedImage = await geminiImageService.generateImage({
         prompt: finalPrompt,
-        enhancePrompt: false // We've already manually constructed the prompt
+        enhancePrompt: false
       });
 
       console.log('Custom image generated. Sending response:', generatedImage);
@@ -351,7 +357,6 @@ app.post('/api/stories/:storyId/generate-all-images', async (req, res) => {
     } catch (error) {
       console.error('Generate custom image error:', error);
 
-      // Return proper status codes for validation errors
       if (error instanceof z.ZodError) {
         return res.status(400).json({
           error: 'Invalid request data',
@@ -364,6 +369,7 @@ app.post('/api/stories/:storyId/generate-all-images', async (req, res) => {
       });
     }
   });
+
 
   // Delete a story
   app.delete('/api/stories/:id', async (req, res) => {
@@ -426,6 +432,191 @@ app.post('/api/stories/:storyId/generate-all-images', async (req, res) => {
       console.error('Export PDF error:', error);
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Failed to export story as PDF'
+      });
+    }
+  });
+
+
+// Generate cover images (front and back)
+app.post('/api/stories/:storyId/generate-cover-images', async (req, res) => {
+  try {
+    const story = await storage.getStory(req.params.storyId);
+    if (!story) {
+      return res.status(404).json({ error: 'Story not found' });
+    }
+
+    // Check if story has cover prompts
+    if (!story.frontCoverPrompt || !story.backCoverPrompt) {
+      return res.status(400).json({ 
+        error: 'Story must have cover prompts. Generate covers first.' 
+      });
+    }
+
+    const { characterDescription } = req.body;
+
+    // Get the style used for this story (default to anime_kid if not set)
+    const imageStyleId = story.imageStyleId || 1;
+    const selectedStyle = Object.values(IMAGE_STYLES).find(s => s.id === imageStyleId) || IMAGE_STYLES.anime_kid;
+
+    let characterPrefix = "";
+    if (characterDescription && characterDescription.trim()) {
+      characterPrefix = `MAIN CHARACTER (must appear exactly the same): ${characterDescription.trim()}.`;
+    }
+
+    const storyPrefix = `Story: "${story.title}".`;
+
+    // Generate front cover image
+    const frontCoverPrompt = characterDescription 
+      ? `${characterPrefix} ${storyPrefix} ${story.frontCoverPrompt}`
+      : story.frontCoverPrompt;
+    
+    console.log('Generating front cover image...');
+    const frontCoverImage = await geminiImageService.generateImage({
+      prompt: frontCoverPrompt,
+      enhancePrompt: false
+    });
+
+    // Generate back cover image
+    const backCoverPrompt = `${storyPrefix} ${story.backCoverPrompt}`;
+    
+    console.log('Generating back cover image...');
+    const backCoverImage = await geminiImageService.generateImage({
+      prompt: backCoverPrompt,
+      enhancePrompt: false,
+      sessionId: frontCoverImage.sessionId
+    });
+
+    // Clean up session
+    geminiImageService.endChatSession(frontCoverImage.sessionId);
+
+    // Update story with cover image URLs
+    const updatedStory = await storage.updateStory(story.id, {
+      frontCoverImageUrl: frontCoverImage.imageUrl,
+      backCoverImageUrl: backCoverImage.imageUrl
+    });
+
+    res.json({
+      story: updatedStory,
+      frontCoverImage: frontCoverImage.imageUrl,
+      backCoverImage: backCoverImage.imageUrl
+    });
+
+  } catch (error) {
+    console.error('Generate cover images error:', error);
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to generate cover images'
+    });
+  }
+});
+
+// Combined API: Generate both cover prompts and images in one call
+app.post('/api/stories/:storyId/generate-complete-covers', async (req, res) => {
+  try {
+    const story = await storage.getStory(req.params.storyId);
+    if (!story) {
+      return res.status(404).json({ error: 'Story not found' });
+    }
+
+    const pages = await storage.getStoryPages(req.params.storyId);
+    const { characterDescription, customInstructions } = req.body;
+
+    // Get the style used for this story
+    const imageStyleId = story.imageStyleId || 1;
+    const selectedStyle = Object.values(IMAGE_STYLES).find(s => s.id === imageStyleId) || IMAGE_STYLES.anime_kid;
+
+    // Step 1: Generate cover prompts with OpenAI
+    const storyData = {
+      title: story.title,
+      targetAge: "4-8 years old",
+      pages: pages.map(p => ({
+        pageNumber: p.pageNumber,
+        text: p.text,
+        imagePrompt: p.imagePrompt
+      })),
+      frontCover: { type: 'front' as const, imagePrompt: '' },
+      backCover: { type: 'back' as const, imagePrompt: '' }
+    };
+
+    console.log('Generating cover prompts...');
+    const { frontCover, backCover } = await openAIStoryService.regenerateCovers(
+      storyData, 
+      customInstructions,
+      imageStyleId // Pass the style ID
+    );
+
+    // Step 2: Generate images with Gemini
+    let characterPrefix = "";
+    if (characterDescription && characterDescription.trim()) {
+      characterPrefix = `MAIN CHARACTER (must appear exactly the same): ${characterDescription.trim()}.`;
+    }
+
+    const storyPrefix = `Story: "${story.title}".`;
+
+    console.log('Generating front cover image...');
+    const frontCoverPrompt = characterDescription
+      ? `${characterPrefix} ${storyPrefix} ${frontCover.imagePrompt}`
+      : frontCover.imagePrompt;
+    
+    const frontCoverImage = await geminiImageService.generateImage({
+      prompt: frontCoverPrompt,
+      enhancePrompt: false
+    });
+
+    console.log('Generating back cover image...');
+    const backCoverPrompt = `${storyPrefix} ${backCover.imagePrompt}`;
+    const backCoverImage = await geminiImageService.generateImage({
+      prompt: backCoverPrompt,
+      enhancePrompt: false,
+      sessionId: frontCoverImage.sessionId
+    });
+
+    // Step 3: Update database with all cover data
+    const updatedStory = await storage.updateStory(story.id, {
+      frontCoverPrompt: frontCover.imagePrompt,
+      backCoverPrompt: backCover.imagePrompt,
+      backCoverText: backCover.text,
+      frontCoverImageUrl: frontCoverImage.imageUrl,
+      backCoverImageUrl: backCoverImage.imageUrl
+    });
+
+    // Clean up session
+    geminiImageService.endChatSession(frontCoverImage.sessionId);
+
+    res.json({
+      story: updatedStory,
+      frontCover: {
+        ...frontCover,
+        imageUrl: frontCoverImage.imageUrl
+      },
+      backCover: {
+        ...backCover,
+        imageUrl: backCoverImage.imageUrl
+      },
+      message: 'Successfully generated complete covers for the story'
+    });
+
+  } catch (error) {
+    console.error('Generate complete covers error:', error);
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to generate complete covers'
+    });
+  }
+});
+
+
+// Get available image styles
+  app.get('/api/styles', async (req, res) => {
+    try {
+      const styles = Object.values(IMAGE_STYLES).map(style => ({
+        id: style.id,
+        name: style.name,
+        description: style.prompt.substring(0, 100) + '...' // Preview of the style
+      }));
+      res.json(styles);
+    } catch (error) {
+      console.error('Get styles error:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to get styles'
       });
     }
   });

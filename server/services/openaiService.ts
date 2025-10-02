@@ -60,18 +60,18 @@ export interface GeneratedStory {
 
 export class OpenAIStoryService {
   async generateStory(request: StoryGenerationRequest): Promise<GeneratedStory> {
-    const { 
-      prompt, 
-      totalPages, 
-      targetAge = "4-8 years old", 
-      authorName, 
+    const {
+      prompt,
+      totalPages,
+      targetAge = "4-8 years old",
+      authorName,
       websiteName = "StoryForge",
       imageStyleId = 1 // Default to anime style
     } = request;
-    
+
     // Get the selected style
     const selectedStyle = Object.values(IMAGE_STYLES).find(s => s.id === imageStyleId) || IMAGE_STYLES.anime_kid;
-    
+
     const systemPrompt = `You are a master children's book author specializing in creating engaging, educational, and age-appropriate stories for children ${targetAge}.
 
 Your task is to create a complete children's storybook with exactly ${totalPages} pages based on the user's prompt, PLUS front and back cover designs.
@@ -139,15 +139,15 @@ Remember to start EVERY imagePrompt with the exact style description provided.`;
 
     try {
       console.log(`Generating story with style: ${selectedStyle.name} (ID: ${imageStyleId})`);
-      
+
       const response = await openai.chat.completions.create({
-        model: "gpt-4",
+        model: "gpt-5-nano",
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt }
         ],
         response_format: { type: "json_object" },
-        temperature: 0.7, // Add some creativity but maintain consistency
+        temperature: 1, // Add some creativity but maintain consistency
       });
 
       const content = response.choices[0].message.content;
@@ -156,7 +156,7 @@ Remember to start EVERY imagePrompt with the exact style description provided.`;
       }
 
       const generatedStory = JSON.parse(content) as GeneratedStory;
-      
+
       // Validate the response structure
       if (!generatedStory.title || !generatedStory.pages || !generatedStory.frontCover || !generatedStory.backCover) {
         throw new Error("Invalid story structure received from OpenAI - missing covers or pages");
@@ -175,10 +175,10 @@ Remember to start EVERY imagePrompt with the exact style description provided.`;
       // Ensure covers have correct types
       generatedStory.frontCover.type = 'front';
       generatedStory.backCover.type = 'back';
-      
+
       // Set the style ID in the response
       generatedStory.imageStyleId = imageStyleId;
-      
+
       console.log("Story generated successfully with consistent style");
       return generatedStory;
 
@@ -191,7 +191,7 @@ Remember to start EVERY imagePrompt with the exact style description provided.`;
   async regeneratePage(originalStory: GeneratedStory, pageNumber: number, customPrompt?: string): Promise<GeneratedPage> {
     // Get the style that was used for the original story
     const selectedStyle = Object.values(IMAGE_STYLES).find(s => s.id === originalStory.imageStyleId) || IMAGE_STYLES.anime_kid;
-    
+
     const systemPrompt = `You are helping to regenerate a single page of an existing children's story.
     
 Story context:
@@ -251,10 +251,10 @@ Remember to start the imagePrompt with the exact style description.`;
     }
   }
 
-  async regenerateCovers(originalStory: GeneratedStory, customInstructions?: string): Promise<{frontCover: GeneratedCover, backCover: GeneratedCover}> {
+  async regenerateCovers(originalStory: GeneratedStory, customInstructions?: string): Promise<{ frontCover: GeneratedCover, backCover: GeneratedCover }> {
     // Get the style that was used for the original story
     const selectedStyle = Object.values(IMAGE_STYLES).find(s => s.id === originalStory.imageStyleId) || IMAGE_STYLES.anime_kid;
-    
+
     const systemPrompt = `You are helping to regenerate the front and back covers for an existing children's story.
     
 Story context:

@@ -2,54 +2,54 @@ import * as path from "path";
 import * as fs from "fs";
 import { GoogleGenAI, Modality } from "@google/genai";
 
-// DON'T DELETE THIS COMMENT
-// Follow these instructions when using this blueprint:
-// - Note that the newest Gemini model series is "gemini-2.5-flash" or gemini-2.5-pro"
-//   - do not change this unless explicitly requested by the user
-
-// This API key is from Gemini Developer API Key, not vertex AI API Key
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
 export interface ImageGenerationRequest {
   prompt: string;
   enhancePrompt?: boolean;
-  sessionId?: string; // Optional: to continue an existing chat session
-  previousImagePath?: string; // Optional: for editing existing images
+  sessionId?: string;
+  previousImagePath?: string;
+  storyId?: string; // Track which story this belongs to
 }
 
 export interface GeneratedImage {
   imageUrl: string;
   prompt: string;
-  sessionId: string; // Return session ID for future edits
+  sessionId: string;
+}
+
+interface ImageHistoryItem {
+  path: string;
+  timestamp: number;
 }
 
 /**
- * Manages persistent chat sessions for multi-turn image generation
+ * Manages persistent chat sessions with limited image history
  */
 class ChatSessionManager {
   private sessions: Map<string, any> = new Map();
   private sessionTimeout = 30 * 60 * 1000; // 30 minutes
   private sessionTimestamps: Map<string, number> = new Map();
+  private sessionImageHistory: Map<string, ImageHistoryItem[]> = new Map(); // Track images per session
+  private readonly MAX_IMAGES_IN_CONTEXT = 4; // Keep only last 4 images
 
   /**
    * Get or create a chat session
    */
-  getOrCreateSession(sessionId?: string): { session: any; id: string } {
-    // Clean up old sessions first
+  getOrCreateSession(sessionId?: string, storyId?: string): { session: any; id: string } {
     this.cleanupExpiredSessions();
 
     if (sessionId && this.sessions.has(sessionId)) {
-      // Reuse existing session
       const session = this.sessions.get(sessionId)!;
       this.sessionTimestamps.set(sessionId, Date.now());
       console.log(`Reusing existing chat session: ${sessionId}`);
       return { session, id: sessionId };
     }
 
-    // Create new session
-    const newSessionId = this.generateSessionId();
+    // Create new session (with optional storyId for tracking)
+    const newSessionId = this.generateSessionId(storyId);
     const session = ai.chats.create({
-      model: "gemini-2.0-flash-preview-image-generation",
+      model: "gemini-2.5-flash-image-preview",
       config: {
         responseModalities: [Modality.TEXT, Modality.IMAGE],
       },
@@ -57,9 +57,38 @@ class ChatSessionManager {
 
     this.sessions.set(newSessionId, session);
     this.sessionTimestamps.set(newSessionId, Date.now());
+    this.sessionImageHistory.set(newSessionId, []); // Initialize empty history
     console.log(`Created new chat session: ${newSessionId}`);
     
     return { session, id: newSessionId };
+  }
+
+  /**
+   * Add an image to session history (maintains only last N images)
+   */
+  addImageToHistory(sessionId: string, imagePath: string): void {
+    if (!this.sessionImageHistory.has(sessionId)) {
+      this.sessionImageHistory.set(sessionId, []);
+    }
+
+    const history = this.sessionImageHistory.get(sessionId)!;
+    history.push({ path: imagePath, timestamp: Date.now() });
+
+    // Keep only the last MAX_IMAGES_IN_CONTEXT images
+    if (history.length > this.MAX_IMAGES_IN_CONTEXT) {
+      const removed = history.shift(); // Remove oldest
+      console.log(`Removed old image from context: ${removed?.path}`);
+    }
+
+    console.log(`Session ${sessionId} now has ${history.length} images in context`);
+  }
+
+  /**
+   * Get recent images for a session (for manual history management)
+   */
+  getRecentImages(sessionId: string): string[] {
+    const history = this.sessionImageHistory.get(sessionId) || [];
+    return history.map(item => item.path);
   }
 
   /**
@@ -68,6 +97,7 @@ class ChatSessionManager {
   deleteSession(sessionId: string): boolean {
     console.log(`Deleting chat session: ${sessionId}`);
     this.sessionTimestamps.delete(sessionId);
+    this.sessionImageHistory.delete(sessionId);
     return this.sessions.delete(sessionId);
   }
 
@@ -88,14 +118,16 @@ class ChatSessionManager {
       console.log(`Cleaning up expired session: ${sessionId}`);
       this.sessions.delete(sessionId);
       this.sessionTimestamps.delete(sessionId);
+      this.sessionImageHistory.delete(sessionId);
     });
   }
 
   /**
    * Generate unique session ID
    */
-  private generateSessionId(): string {
-    return `chat_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+  private generateSessionId(storyId?: string): string {
+    const base = `chat_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return storyId ? `${base}_story_${storyId}` : base;
   }
 
   /**
@@ -114,28 +146,27 @@ export class GeminiImageService {
    * Generate or edit an image with persistent chat session
    */
   async generateImage(request: ImageGenerationRequest): Promise<GeneratedImage> {
-    const { prompt, enhancePrompt = true, sessionId, previousImagePath } = request;
+    const { prompt, enhancePrompt = true, sessionId, previousImagePath, storyId } = request;
     
     // Get or create chat session
-    const { session, id } = sessionManager.getOrCreateSession(sessionId);
+    const { session, id } = sessionManager.getOrCreateSession(sessionId, storyId);
     
-    // Enhance the prompt for better children's book style images
+    // Enhance the prompt if needed
     const enhancedPrompt = enhancePrompt ? this.enhanceImagePrompt(prompt) : prompt;
     
     try {
-    // ✅ FIX: Save to public/generated-images instead of /tmp
-    const tempDir = path.join(process.cwd(), 'public', 'generated-images');
-    if (!fs.existsSync(tempDir)) {
-      fs.mkdirSync(tempDir, { recursive: true });
-    }
+      const tempDir = path.join(process.cwd(), 'public', 'generated-images');
+      if (!fs.existsSync(tempDir)) {
+        fs.mkdirSync(tempDir, { recursive: true });
+      }
 
-    const fileName = `story-image-${Date.now()}.png`;
-    const imagePath = path.join(tempDir, fileName); // Use path.join
+      const fileName = `story-image-${Date.now()}.png`;
+      const imagePath = path.join(tempDir, fileName);
 
-      // Build message parts
+      // Build message parts - only text for now
       const messageParts: any[] = [{ text: enhancedPrompt }];
 
-      // If editing an existing image, include it in the message
+      // If editing an existing image, include it
       if (previousImagePath && fs.existsSync(previousImagePath)) {
         const imageData = fs.readFileSync(previousImagePath);
         const base64Image = imageData.toString('base64');
@@ -148,7 +179,7 @@ export class GeminiImageService {
         console.log(`Including previous image in chat: ${previousImagePath}`);
       }
 
-      // Send message through the chat session (maintains history)
+      // Send message through the chat session
       const response = await session.sendMessage({ message: messageParts });
 
       const candidates = response.candidates;
@@ -168,6 +199,9 @@ export class GeminiImageService {
           fs.writeFileSync(imagePath, imageData);
           imageGenerated = true;
           console.log(`Story image saved as ${imagePath}`);
+          
+          // Add to session history (automatically maintains last 4)
+          sessionManager.addImageToHistory(id, imagePath);
           break;
         }
       }
@@ -176,11 +210,10 @@ export class GeminiImageService {
         throw new Error("No image data found in Gemini response");
       }
 
-      // Return the file path and session ID
       return {
         imageUrl: `/api/images/${fileName}`,
         prompt: enhancedPrompt,
-        sessionId: id, // Return session ID so client can continue the conversation
+        sessionId: id,
       };
 
     } catch (error) {
@@ -190,7 +223,6 @@ export class GeminiImageService {
   }
 
   private enhanceImagePrompt(originalPrompt: string): string {
-    // Add consistent styling and quality improvements for children's book illustrations
     const enhancements = [
       "Colorful children's book illustration style",
       "warm and inviting atmosphere",
@@ -202,42 +234,39 @@ export class GeminiImageService {
       "high quality digital art"
     ];
 
-    // Check if prompt already mentions children's book style
     const hasBookStyle = originalPrompt.toLowerCase().includes('children\'s book') || 
                         originalPrompt.toLowerCase().includes('storybook') ||
                         originalPrompt.toLowerCase().includes('illustration');
 
     if (hasBookStyle) {
-      // Just add quality enhancements
       return `${originalPrompt}, ${enhancements.slice(1).join(', ')}`;
     } else {
-      // Add full enhancement
       return `${originalPrompt}, ${enhancements.join(', ')}`;
     }
   }
 
   /**
    * Regenerate/edit an image using chat session
-   * This maintains conversation context for iterative editing
    */
   async regenerateImage(
     originalPrompt: string, 
     customInstructions?: string,
     sessionId?: string,
-    previousImagePath?: string
+    previousImagePath?: string,
+    storyId?: string
   ): Promise<GeneratedImage> {
     let modifiedPrompt = originalPrompt;
     
     if (customInstructions) {
-      // For chat-based editing, use conversational instructions
       modifiedPrompt = customInstructions;
     }
 
     return this.generateImage({ 
       prompt: modifiedPrompt, 
-      enhancePrompt: !customInstructions, // Don't enhance if custom instructions provided
-      sessionId, // Pass session ID to continue conversation
-      previousImagePath, // Include previous image for editing
+      enhancePrompt: !customInstructions,
+      sessionId,
+      previousImagePath,
+      storyId
     });
   }
 
@@ -254,88 +283,13 @@ export class GeminiImageService {
   getActiveSessionCount(): number {
     return sessionManager.getActiveSessionCount();
   }
+
+  /**
+   * Get recent images in a session (for debugging)
+   */
+  getSessionImageHistory(sessionId: string): string[] {
+    return sessionManager.getRecentImages(sessionId);
+  }
 }
 
 export const geminiImageService = new GeminiImageService();
-
-// // Example usage scenarios:
-
-// // Scenario 1: Generate single image (new session created automatically)
-// async function example1() {
-//   const result1 = await geminiImageService.generateImage({
-//     prompt: "A happy robot in a garden",
-//   });
-//   console.log("Generated:", result1.imageUrl, "Session:", result1.sessionId);
-// }
-
-// // Scenario 2: Generate multiple images in same conversation
-// async function example2() {
-//   // First image
-//   const result1 = await geminiImageService.generateImage({
-//     prompt: "A blue car on a street",
-//   });
-//   console.log("Image 1:", result1.imageUrl, "Session:", result1.sessionId);
-
-//   // Second image - continues the conversation using same session
-//   const result2 = await geminiImageService.generateImage({
-//     prompt: "Now make it red",
-//     sessionId: result1.sessionId, // Reuse session ID
-//   });
-//   console.log("Image 2:", result2.imageUrl, "Session:", result2.sessionId);
-
-//   // Third image - continues editing
-//   const result3 = await geminiImageService.generateImage({
-//     prompt: "Add a rainbow in the sky",
-//     sessionId: result2.sessionId, // Reuse session ID
-//   });
-//   console.log("Image 3:", result3.imageUrl, "Session:", result3.sessionId);
-// }
-
-// // Scenario 3: Edit existing image using chat
-// async function example3() {
-//   // Generate initial image
-//   const result1 = await geminiImageService.generateImage({
-//     prompt: "A dog wearing a hat",
-//   });
-  
-//   // Edit the image by referencing it
-//   const result2 = await geminiImageService.regenerateImage(
-//     result1.prompt,
-//     "Turn the hat into a crown", // Conversational edit
-//     result1.sessionId, // Continue same chat session
-//     `/tmp/generated-images/${result1.imageUrl.split('/').pop()}` // Path to previous image
-//   );
-  
-//   console.log("Edited image:", result2.imageUrl);
-// }
-
-// // Scenario 4: Story with multiple pages (maintains context)
-// async function example4StoryGeneration() {
-//   let currentSessionId: string | undefined = undefined;
-
-//   // Generate page 1
-//   const page1 = await geminiImageService.generateImage({
-//     prompt: "Page 1: A little girl named Mira finds a magical shell on the beach",
-//     sessionId: currentSessionId,
-//   });
-//   currentSessionId = page1.sessionId;
-//   console.log("Page 1 generated");
-
-//   // Generate page 2 - chat remembers Mira from page 1
-//   const page2 = await geminiImageService.generateImage({
-//     prompt: "Page 2: Mira holds the shell and it starts glowing",
-//     sessionId: currentSessionId, // Chat knows about Mira already
-//   });
-//   currentSessionId = page2.sessionId;
-//   console.log("Page 2 generated");
-
-//   // Generate page 3 - chat remembers the entire story context
-//   const page3 = await geminiImageService.generateImage({
-//     prompt: "Page 3: The shell takes Mira on an underwater adventure",
-//     sessionId: currentSessionId,
-//   });
-//   console.log("Page 3 generated");
-
-//   // Clean up session when done
-//   geminiImageService.endChatSession(page3.sessionId);
-// }
